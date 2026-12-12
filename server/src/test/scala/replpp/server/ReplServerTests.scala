@@ -9,15 +9,21 @@ import replpp.util.{ClasspathHelper, SimpleDriver, pathAsString}
 import requests.RequestFailedException
 import ujson.Value.Value
 
-import java.net.URLEncoder
+import java.io.{BufferedReader, InputStreamReader}
+import java.net.http.{HttpClient, WebSocket, WebSocketHandshakeException}
+import java.net.{Socket, URI, URLEncoder}
+import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
-import java.util.UUID
+import java.util.{Base64, UUID}
+import java.util.concurrent.{CompletableFuture, ExecutionException, TimeUnit}
+import scala.util.Using
 import java.util.concurrent.locks.{Lock, ReentrantLock}
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.*
 import scala.concurrent.duration.*
 
 class ReplServerTests extends AnyWordSpec with Matchers {
+  import Fixture.{NoAuthSecurity, TestSecurity, TestToken}
   private val ValidBasicAuthHeaderVal: String = "Basic dXNlcm5hbWU6cGFzc3dvcmQ="
   private val DefaultPromiseAwaitTimeout: FiniteDuration = Duration(10, SECONDS)
 
@@ -38,6 +44,69 @@ class ReplServerTests extends AnyWordSpec with Matchers {
   if (isGithubActions && isWindows) {
     info("tests were cancelled because github actions windows doesn't support them for some unknown reason...")
   } else {
+
+    "security checks" should {
+      "refuse a cross-origin text/plain query and not execute it (CSRF), even without authentication" in Fixture(security = NoAuthSecurity) { url =>
+        val markerFile = Files.createTempFile("srp-csrf", ".txt")
+        Files.delete(markerFile)
+        // what a browser sends for `fetch(url, {mode: "no-cors", method: "POST", body: ...})` from another website
+        val statusCode = rawRequestStatus(url, "POST /query-sync",
+          headers = Seq("Content-Type" -> "text/plain;charset=UTF-8", "Origin" -> "http://attacker.example", "Sec-Fetch-Site" -> "cross-site"),
+          body = ujson.Obj("query" -> writeFileQuery(markerFile)).toString)
+        statusCode shouldBe 403
+        Files.exists(markerFile) shouldBe false
+      }
+
+      "refuse a query that isn't application/json, even without authentication" in Fixture(security = NoAuthSecurity) { url =>
+        val markerFile = Files.createTempFile("srp-content-type", ".txt")
+        Files.delete(markerFile)
+        val response = requests.post(
+          s"$url/query-sync",
+          data = ujson.Obj("query" -> writeFileQuery(markerFile)).toString,
+          headers = Seq("Content-Type" -> "text/plain"),
+          check = false
+        )
+        response.statusCode shouldBe 415
+        Files.exists(markerFile) shouldBe false
+      }
+
+      "refuse a request whose Host header isn't allowed (DNS rebinding)" in Fixture() { url =>
+        val statusCode = rawRequestStatus(url, s"GET /result/${UUID.randomUUID()}",
+          headers = Seq("Host" -> "attacker.example:8081", "Authorization" -> s"Bearer $TestToken"))
+        statusCode shouldBe 403
+      }
+
+      "refuse a query without credentials" in Fixture() { url =>
+        val response = requests.post(s"$url/query-sync", data = ujson.Obj("query" -> "1").toString,
+          headers = Seq("Content-Type" -> "application/json"), check = false)
+        response.statusCode shouldBe 401
+        response.headers("www-authenticate") shouldBe Seq("""Bearer realm="scala-repl-pp"""")
+      }
+
+      "accept the token as bearer token" in Fixture() { url =>
+        postQuerySync(url, "val viaBearer = 41 + 1", authHeaderVal = s"Bearer $TestToken")("stdout").str should include("val viaBearer: Int = 42")
+      }
+
+      "accept the token as basic auth password with any username" in Fixture() { url =>
+        val basicAuth = "Basic " + Base64.getEncoder.encodeToString(s"anyone:$TestToken".getBytes(UTF_8))
+        postQuerySync(url, "val viaBasic = 41 + 1", authHeaderVal = basicAuth)("stdout").str should include("val viaBasic: Int = 42")
+      }
+
+      "refuse a websocket handshake from a foreign origin (cross-site websocket hijacking)" in Fixture() { url =>
+        val handshake = connectWebsocket(url, origin = Some("http://attacker.example"))
+        val exception = intercept[ExecutionException](handshake.get(DefaultPromiseAwaitTimeout.toSeconds, TimeUnit.SECONDS))
+        exception.getCause shouldBe a[WebSocketHandshakeException]
+        exception.getCause.asInstanceOf[WebSocketHandshakeException].getResponse.statusCode shouldBe 403
+      }
+
+      "accept requests from an explicitly allowed origin" in Fixture(security = TestSecurity.copy(allowedOrigins = Set("http://localhost:3000"))) { url =>
+        val websocket = connectWebsocket(url, origin = Some("http://localhost:3000")).get(DefaultPromiseAwaitTimeout.toSeconds, TimeUnit.SECONDS)
+        websocket.abort()
+        val response = requests.post(s"$url/query-sync", data = ujson.Obj("query" -> "1").toString,
+          headers = Seq("Content-Type" -> "application/json", "Origin" -> "http://localhost:3000", "Authorization" -> s"Bearer $TestToken"))
+        response.statusCode shouldBe 200
+      }
+    }
 
     "asynchronous api" should {
       "allow websocket connections to the `/connect` endpoint" in Fixture() { url =>
@@ -392,7 +461,7 @@ class ReplServerTests extends AnyWordSpec with Matchers {
     val postResponse = requests.post(
       endpoint,
       data = ujson.Obj("query" -> query).toString,
-      headers = Seq("authorization" -> authHeaderVal)
+      headers = Seq("authorization" -> authHeaderVal, "Content-Type" -> "application/json")
     )
     if (postResponse.bytes.length > 0)
       ujson.read(postResponse.bytes)
@@ -406,6 +475,30 @@ class ReplServerTests extends AnyWordSpec with Matchers {
     ujson.read(getResponse.bytes)
   }
 
+  private def writeFileQuery(path: Path): String =
+    s"""java.nio.file.Files.writeString(java.nio.file.Paths.get("${pathAsString(path).replace("\\", "\\\\")}"), "pwned")"""
+
+  /** Sends a raw HTTP request, to set headers like `Host` and `Origin` that the jdk http clients don't let us set. */
+  private def rawRequestStatus(url: String, requestLine: String, headers: Seq[(String, String)], body: String = ""): Int = {
+    val uri = URI.create(url)
+    val allHeaders =
+      Seq("Host" -> s"${uri.getHost}:${uri.getPort}").filterNot(_ => headers.exists(_._1 == "Host")) ++ headers ++
+        Seq("Content-Length" -> body.getBytes(UTF_8).length.toString, "Connection" -> "close")
+    val request = s"$requestLine HTTP/1.1\r\n" + allHeaders.map { case (name, value) => s"$name: $value\r\n" }.mkString + "\r\n" + body
+    Using.resource(new Socket(uri.getHost, uri.getPort)) { socket =>
+      socket.getOutputStream.write(request.getBytes(UTF_8))
+      socket.getOutputStream.flush()
+      val statusLine = new BufferedReader(new InputStreamReader(socket.getInputStream, UTF_8)).readLine()
+      statusLine.split(" ")(1).toInt
+    }
+  }
+
+  private def connectWebsocket(url: String, origin: Option[String]): CompletableFuture[WebSocket] = {
+    val builder = HttpClient.newHttpClient().newWebSocketBuilder()
+    origin.foreach(builder.header("Origin", _))
+    builder.buildAsync(URI.create(s"${websocketUrl(url)}/connect"), new WebSocket.Listener {})
+  }
+
   /**
    * org.java_websocket.client.WebSocketClient expects the url scheme to be either `ws` or `wss`,
    * and this tests mixes the two cases widely, so I found this to be the simplest way around it...
@@ -415,6 +508,14 @@ class ReplServerTests extends AnyWordSpec with Matchers {
 }
 
 object Fixture {
+  val TestToken = "test-token"
+  val TestSecurity: ServerSecurity = ServerSecurity(
+    token = Some(TestToken),
+    usernamePassword = Some(UsernamePasswordAuth("username", "password")),
+    allowedHosts = Some(ServerSecurity.LoopbackHosts),
+    allowedOrigins = Set.empty
+  )
+  val NoAuthSecurity: ServerSecurity = TestSecurity.copy(token = None, usernamePassword = None)
   
   def compilerArgs(additionalClasspathEntryMaybe: Option[Path]) = {
     val inheritedClasspath = System.getProperty("java.class.path")
@@ -430,7 +531,8 @@ object Fixture {
   def apply[T](
     predefCode: String = "",
     runBeforeCode: Seq[String] = Seq.empty,
-    runAfterCode: Seq[String] = Seq.empty)(urlToResult: String => T): T = {
+    runAfterCode: Seq[String] = Seq.empty,
+    security: ServerSecurity = TestSecurity)(urlToResult: String => T): T = {
 
     val runBeforeCode0 = DefaultRunBeforeLines(using Colors.BlackWhite) ++ globalRunBeforeLines ++ runBeforeCode
     val additionalClasspathEntryMaybe: Option[Path] =
@@ -448,7 +550,7 @@ object Fixture {
 
     val host = "localhost"
     val port = 8081
-    val replServer = new ReplServer(embeddedRepl, host, port, Some(UsernamePasswordAuth("username", "password")))
+    val replServer = new ReplServer(embeddedRepl, host, port, security)
     val server = io.undertow.Undertow.builder
       .addHttpListener(replServer.port, replServer.host)
       .setHandler(replServer.defaultHandler)
