@@ -16,6 +16,9 @@ jobs:
           distribution: temurin
           java-version: 21
           cache: sbt
+      - name: Install unzip (missing on newer Windows runner images, required by sbt/setup-sbt)
+        if: runner.os == 'Windows'
+        run: choco install unzip --yes --no-progress
       - uses: sbt/setup-sbt@67d461eba2c4753196c230e02da850757ba4775e # v1.5.14
       - name: Build and test
         shell: bash

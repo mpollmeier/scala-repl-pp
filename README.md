@@ -48,6 +48,7 @@ markdown-toc --maxdepth 2 README.md|tail -n +4
   * [`using resolver` directive: add dependency resolvers](#using-resolver-directive-add-dependency-resolvers)
   * [Attach a debugger for remote jvm debugging](#attach-a-debugger-for-remote-jvm-debugging)
 - [Server mode](#server-mode)
+  * [Server security](#server-security)
   * [Server mode for your project](#server-mode-for-your-project)
 - [Showcase: integrate into a project](#showcase-integrate-into-a-project)
 - [FAQ](#faq)
@@ -417,18 +418,29 @@ If you want to debug a script, it's slightly different. Scripts are executed in 
 > [!NOTE]
 > `srp-server` isn't currently available as a bootstrapped binary, so you need to either [stage it locally](#how-can-i-buildstage-a-local-version) first using `sbt stage` or add it as a dependency to your project.
 
+> [!WARNING]
+> The server evaluates arbitrary code that clients send it - i.e. it is remote code execution by design. It therefore always requires authentication, unless you explicitly disable it. See [Server security](#server-security).
+
 ```bash
+export SRP_SERVER_AUTH_TOKEN=$(openssl rand -hex 32)
 ./srp-server
 
-curl http://localhost:8080/query-sync -X POST -d '{"query": "val foo = 42"}'
+function srp-query() {
+  curl --silent http://localhost:8080/query-sync -X POST \
+    -H "Authorization: Bearer $SRP_SERVER_AUTH_TOKEN" -H 'Content-Type: application/json' -d "$1"
+}
+
+srp-query '{"query": "val foo = 42"}'
 # {"success":true,"stdout":"val foo: Int = 42\n",...}
 
-curl http://localhost:8080/query-sync -X POST -d '{"query": "val bar = foo + 1"}'
+srp-query '{"query": "val bar = foo + 1"}'
 # {"success":true,"stdout":"val bar: Int = 43\n",...}
 
-curl http://localhost:8080/query-sync -X POST -d '{"query":"println(\"OMG remote code execution!!1!\")"}'
+srp-query '{"query":"println(\"OMG remote code execution!!1!\")"}'
 # {"success":true,"stdout":"",...}%
 ```
+
+If you don't configure any credentials, `srp-server` generates a random token at startup and prints it.
 
 For a nice user experience enable colors and create small wrapper function to interact with the server:
 ```bash
@@ -436,7 +448,8 @@ For a nice user experience enable colors and create small wrapper function to in
 
 function srp-remote() {
   QUERY="{\"query\": \"$@\"}"
-  curl --silent http://localhost:8080/query-sync -X POST -d $QUERY | jq --raw-output .stdout
+  curl --silent http://localhost:8080/query-sync -X POST \
+    -H "Authorization: Bearer $SRP_SERVER_AUTH_TOKEN" -H 'Content-Type: application/json' -d $QUERY | jq --raw-output .stdout
 }
 
 srp-remote 'val foo = 42'
@@ -446,11 +459,13 @@ srp-remote 'val foo = 42'
 
 The same for windows and powershell:
 ```
+$env:SRP_SERVER_AUTH_TOKEN = [guid]::NewGuid().ToString("N") + [guid]::NewGuid().ToString("N")
 ./srp-server.bat
 
-Invoke-WebRequest -Method 'Post' -Uri http://localhost:8080/query-sync -ContentType "application/json" -Body '{"query": "val foo = 42"}'
+$headers = @{ Authorization = "Bearer $env:SRP_SERVER_AUTH_TOKEN" }
+Invoke-WebRequest -Method 'Post' -Uri http://localhost:8080/query-sync -Headers $headers -ContentType "application/json" -Body '{"query": "val foo = 42"}'
 # Content           : {"success":true,"stdout":"val foo: Int = 42\r\n","uuid":"02f843ba-671d-4fb5-b345-91c1dcf5786d"}
-Invoke-WebRequest -Method 'Post' -Uri http://localhost:8080/query-sync -ContentType "application/json" -Body '{"query": "foo + 1"}'
+Invoke-WebRequest -Method 'Post' -Uri http://localhost:8080/query-sync -Headers $headers -ContentType "application/json" -Body '{"query": "foo + 1"}'
 # Content           : {"success":true,"stdout":"val res0: Int = 43\r\n","uuid":"dc49df42-a390-4177-98d0-ac87a277c7d5"}
 ```
 
@@ -459,7 +474,7 @@ Predef code and runBefore work as well:
 echo val foo = 99 > foo.sc
 ./srp-server --predef foo.sc --runBefore 'import Short.MaxValue'
 
-curl -XPOST http://localhost:8080/query-sync -d '{"query":"val baz = foo + MaxValue"}'
+srp-query '{"query":"val baz = foo + MaxValue"}'
 # {"success":true,"stdout":"val baz: Int = 32866\n",...}
 ```
 
@@ -468,7 +483,7 @@ Adding dependencies:
 echo '//> using dep com.michaelpollmeier:versionsort:1.0.7' > foo.sc
 ./srp-server --predef foo.sc
 
-curl http://localhost:8080/query-sync -X POST -d '{"query": "versionsort.VersionHelper.compare(\"1.0\", \"0.9\")"}'
+srp-query '{"query": "versionsort.VersionHelper.compare(\"1.0\", \"0.9\")"}'
 # {"success":true,"stdout":"val res0: Int = 1\n",...}%
 ```
 
@@ -476,21 +491,43 @@ curl http://localhost:8080/query-sync -X POST -d '{"query": "versionsort.Version
 ```
 ./srp-server
 
-curl http://localhost:8080/query -X POST -d '{"query": "val baz = 93"}'
+curl http://localhost:8080/query -X POST \
+  -H "Authorization: Bearer $SRP_SERVER_AUTH_TOKEN" -H 'Content-Type: application/json' -d '{"query": "val baz = 93"}'
 # {"success":true,"uuid":"e2640fcb-3193-4386-8e05-914b639c3184"}%
 
-curl http://localhost:8080/result/e2640fcb-3193-4386-8e05-914b639c3184
+curl http://localhost:8080/result/e2640fcb-3193-4386-8e05-914b639c3184 -H "Authorization: Bearer $SRP_SERVER_AUTH_TOKEN"
 {"success":true,"uuid":"e2640fcb-3193-4386-8e05-914b639c3184","stdout":"val baz: Int = 93\n"}%
 ```
 
-There's even a websocket channel that allows you to get notified when the query has finished. For more details and other use cases check out [ReplServerTests.scala](server/src/test/scala/replpp/server/ReplServerTests.scala)
+There's even a websocket channel (`/connect`) that allows you to get notified when the query has finished. For more details and other use cases check out [ReplServerTests.scala](server/src/test/scala/replpp/server/ReplServerTests.scala)
 
-Server-specific configuration options as per `srp --help`:
+## Server security
+Every request has to pass these checks, otherwise the server refuses it before evaluating anything:
+
+| Check | Default | Protects against |
+|-------|---------|------------------|
+| Authentication: `Authorization: Bearer <token>`, or basic auth (with `--server-auth-username`/`--server-auth-password`, or the token as password and any username) | required; if no credentials are configured a random token is generated and printed at startup | anyone who can reach the port |
+| `Host` header | loopback names and `--server-host` (no check when binding to all interfaces, e.g. `0.0.0.0`, unless `--server-allowed-host` is given) | DNS rebinding |
+| `Origin` / `Sec-Fetch-Site` headers | no browser origin allowed | websites in the user's browser sending requests (CSRF) or opening the websocket |
+| `Content-Type: application/json` for `POST` | required | browser "simple requests" that skip the CORS preflight |
+
+The websocket handshake (`/connect`) doesn't require authentication, because it only broadcasts the UUIDs of finished queries - fetching their results via `/result/<uuid>` does. Non-browser clients (curl, the joern python client, ...) don't send `Origin` headers and are not affected by that check.
+
+Recommendations:
+* Pass the token via the `SRP_SERVER_AUTH_TOKEN` environment variable or `--server-auth-token-file` rather than `--server-auth-password`: command line arguments are visible to other users of the machine (e.g. via `ps`).
+* The server speaks plain HTTP. Keep the default `--server-host localhost`. For remote access, put a TLS-terminating reverse proxy in front of it and add its host name with `--server-allowed-host`.
+* Only use `--server-no-auth` in isolated environments: anyone who can connect can run arbitrary code as the server's user.
+
+Server-specific configuration options as per `srp-server --help`:
 ```
 --server-host <value>    Hostname on which to expose the REPL server
 --server-port <value>    Port on which to expose the REPL server
 --server-auth-username <value> Basic auth username for the REPL server
---server-auth-password <value> Basic auth password for the REPL server
+--server-auth-password <value> Basic auth password for the REPL server - note that command line arguments are visible to other local users, prefer --server-auth-token-file
+--server-auth-token-file <value> File containing the authentication token for the REPL server (alternatively: env var SRP_SERVER_AUTH_TOKEN). If no credentials are given, a random token is generated and printed at startup.
+--server-no-auth         Disable authentication - DANGEROUS: anyone who can reach the server can run arbitrary code
+--server-allowed-host <value> Additional host name accepted in the Host header (loopback names and --server-host are always accepted), '*' to accept any. May be given multiple times.
+--server-allowed-origin <value> Browser origin (e.g. http://localhost:3000) allowed to send requests. By default, browser requests from other websites are refused. May be given multiple times.
 ```
 
 ## Server mode for your project
@@ -499,7 +536,7 @@ Server-specific configuration options as per `srp --help`:
 libraryDependencies += "com.michaelpollmeier" % "scala-repl-pp-server_3.9.0" % "<version>"
 ```
 
-Then in your project's sources, execute `replpp.server.ReplServer.startHttpServer` which takes a `replpp.server.Config` as input. For a full working example check out e.g. [joern's server mode](https://github.com/joernio/joern/blob/db22aec598f10ae1b4023ff712f991cb3d817e79/console/src/main/scala/io/joern/console/BridgeBase.scala#L426).
+Then in your project's sources, execute `replpp.server.ReplServer.startHttpServer` which takes a `replpp.server.Config` as input (including the [security](#server-security) settings). For a full working example check out e.g. [joern's server mode](https://github.com/joernio/joern/blob/db22aec598f10ae1b4023ff712f991cb3d817e79/console/src/main/scala/io/joern/console/BridgeBase.scala#L426).
 
 # Showcase: integrate into a project
 
